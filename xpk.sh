@@ -334,6 +334,7 @@ service_start() {
     "$XPK_BIN" check -c "$conf" >/dev/null || die "配置校验失败（运行 xpk check 查看详情）"
     mkdir -p "$XPK_LOG_DIR" "$XPK_STATE_DIR"
     if have_systemd; then
+        systemctl enable xpk.service >/dev/null 2>&1 || true
         systemctl start xpk.service
         sleep 1
         if is_running; then
