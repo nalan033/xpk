@@ -186,9 +186,11 @@ Usage: xpk <command> [args...]
   show [name]                输出配置 TOML（默认当前配置）
 
 配置:
-  add [name] [protocol] ...  添加配置并生成 SOCKS5 本地入口
+  add [protocol] [port]       添加本机服务端入站：自动生成协议-端口名、随机密码、
+                             监听 [::]（IPv4+IPv6），并显示客户端配置
                              支持 anytls / anytls+ws / anytls+wss / socks5 / http / https
-                             不带参数时进入交互式向导
+                             不带参数时进入交互式协议/端口向导
+  add-client ...              旧版客户端出站配置（连接远程服务器的本地 SOCKS5 模式）
   use <name>                 切换当前配置（运行中会自动重启）
   check [name|all]           用 xpk check 校验配置
   del <name> [-y]            删除配置（删除当前配置会切换到下一个）
@@ -214,12 +216,13 @@ Usage: xpk <command> [args...]
                                  xpk latency demo --node "香港 01"
 
 配置添加示例:
-  xpk add hk anytls 203.0.113.10 443 'password' --sni example.com
-  xpk add hkws anytls+ws 203.0.113.10 443 'password' --sni example.com --ws-host cdn.example.com --path /xpk
-  xpk add hkwss anytls+wss 203.0.113.10 443 'password' --sni example.com --ws-host cdn.example.com --path /xpk
-  xpk add up socks5 127.0.0.1 1080 --username u --password p
-  xpk add up https proxy.example.com 443 --username u --password p --sni proxy.example.com
-  xpk add                              # 交互式向导
+  xpk add anytls 61234          # 生成 anytls-61234.toml，监听 [::]:61234
+  xpk add anytls+ws            # 交互式输入端口（默认随机空闲端口）
+  xpk add anytls+wss 443
+  xpk add socks5               # SOCKS5 服务端入站，自动生成用户名/密码
+  xpk add http 8080
+  xpk add https 8443
+  xpk add-client hk anytls 203.0.113.10 443 'password' --sni example.com
 
 路径:
   配置目录 /etc/xpk/conf （当前配置 active.toml -> <name>.toml）
@@ -419,7 +422,7 @@ cmd_check() {
     return "$failed"
 }
 
-cmd_add() {
+cmd_add_client() {
     load_env
     if [ "$#" -eq 0 ]; then
         local input
@@ -602,6 +605,261 @@ EOF
     else
         info "未切换当前配置；使用: xpk use $name"
     fi
+}
+
+pick_free_port() {
+    local p i
+    for i in $(seq 1 40); do
+        p=$((RANDOM % 40001 + 20000))
+        if command -v ss >/dev/null 2>&1; then
+            if ss -lnt 2>/dev/null | awk '{print $4}' | grep -Eq "[:.]${p}$"; then
+                continue
+            fi
+        fi
+        printf '%s\n' "$p"
+        return 0
+    done
+    printf '%s\n' "$((RANDOM % 40001 + 20000))"
+}
+
+random_secret() {
+    if [ -r /proc/sys/kernel/random/uuid ]; then
+        head -n 1 /proc/sys/kernel/random/uuid
+    elif command -v uuidgen >/dev/null 2>&1; then
+        uuidgen
+    else
+        date +%s%N | sha256sum | cut -c1-32
+    fi
+}
+
+detect_public_ip() {
+    local fam="$1" ip=""
+    if command -v curl >/dev/null 2>&1; then
+        ip="$(curl "-${fam}" -fsS --max-time 5 https://one.one.one.one/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p' | head -n 1 || true)"
+        if [ -z "$ip" ] && [ "$fam" = "4" ]; then
+            ip="$(curl -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null || true)"
+        fi
+    fi
+    if [ -z "$ip" ] && command -v wget >/dev/null 2>&1; then
+        ip="$(wget "-${fam}" -qO- --timeout=5 https://one.one.one.one/cdn-cgi/trace 2>/dev/null | sed -n 's/^ip=//p' | head -n 1 || true)"
+    fi
+    printf '%s' "$ip"
+}
+
+print_client_config() {
+    local name="$1" proto="$2" port="$3" password="$4" username="$5" path="$6" ipv4="$7" ipv6="$8"
+    local addr family esc_addr host b64 n
+    echo
+    printf '%s-------------- %s --------------%s\n' "$c_bold" "$name" "$c_reset"
+    printf '协议 (protocol)         = %s\n' "$proto"
+    printf '监听 (listen)           = [::]:%s  (IPv4 + IPv6)\n' "$port"
+    case "$proto" in
+        anytls|anytls+ws|anytls+wss)
+            printf '密码 (password)         = %s\n' "$password"
+            printf '传输层安全 (TLS)        = tls（自签证书）\n'
+            printf '跳过证书验证 (allowInsecure) = true\n'
+            if [ "$proto" != "anytls" ]; then printf 'WebSocket 路径 (path)   = %s\n' "$path"; fi
+            ;;
+        *)
+            printf '用户名 (username)       = %s\n' "$username"
+            printf '密码 (password)         = %s\n' "$password"
+            ;;
+    esac
+    echo
+    printf '%s客户端配置 (XPK [[outbounds]])%s\n' "$c_bold" "$c_reset"
+    echo "# 把下面的 outbounds 加入客户端配置，并让策略组/route.final 指向 tag = \"proxy\""
+    for n in 1 2; do
+        if [ "$n" = 1 ]; then addr="$ipv4"; family="IPv4"; else addr="$ipv6"; family="IPv6"; fi
+        [ -n "$addr" ] || continue
+        esc_addr="$(toml_escape "$addr")"
+        if [ -n "$ipv4" ] && [ -n "$ipv6" ]; then
+            echo "# ---- ${family} ----"
+        fi
+        echo '[[outbounds]]'
+        echo 'tag = "proxy"'
+        printf 'type = "%s"\n' "$proto"
+        printf 'server = "%s"\n' "$esc_addr"
+        printf 'server_port = %s\n' "$port"
+        case "$proto" in
+            anytls|anytls+ws|anytls+wss)
+                printf 'password = "%s"\n' "$password"
+                if [ "$proto" != "anytls" ]; then printf 'path = "%s"\n' "$path"; fi
+                ;;
+            https)
+                printf 'username = "%s"\n' "$username"
+                printf 'password = "%s"\n' "$password"
+                printf 'tls_server_name = "%s"\n' "$esc_addr"
+                ;;
+            *)
+                printf 'username = "%s"\n' "$username"
+                printf 'password = "%s"\n' "$password"
+                ;;
+        esac
+        host="$addr"
+        case "$host" in *:*) host="[${host}]" ;; esac
+        case "$proto" in
+            anytls)
+                echo "# URL: anytls://${password}@${host}:${port}?insecure=1&allowInsecure=1#${name}"
+                ;;
+            socks5)
+                if command -v base64 >/dev/null 2>&1; then
+                    b64="$(printf '%s' "${username}:${password}" | base64 -w 0 2>/dev/null || true)"
+                    [ -n "$b64" ] && echo "# URL: socks://${b64}@${host}:${port}#${name}"
+                fi
+                ;;
+            http)
+                echo "# URL: http://${username}:${password}@${host}:${port}#${name}"
+                ;;
+            https)
+                echo "# URL: https://${username}:${password}@${host}:${port}#${name}"
+                ;;
+        esac
+        echo
+    done
+    if [ "$proto" = "anytls+ws" ] || [ "$proto" = "anytls+wss" ]; then
+        echo "# AnyTLS+WS/WSS 是 XPK 扩展传输；请使用上面的 XPK 客户端配置，通用 URL 无法表达该组合。"
+        echo
+    fi
+    if [ -z "$ipv4" ] && [ -z "$ipv6" ]; then
+        warn "未能自动检测到公网 IP；请把上面的 server 改为服务器实际地址。"
+    elif [ -z "$ipv6" ]; then
+        info "未检测到公网 IPv6；服务端仍监听 [::]（双栈），可用 IPv4 连接。"
+    elif [ -z "$ipv4" ]; then
+        info "未检测到公网 IPv4；服务端仍监听 [::]（双栈），可用 IPv6 连接。"
+    fi
+}
+
+cmd_add() {
+    load_env
+    local proto="${1:-}" port="${2:-}" pick=""
+    if [ -z "$proto" ]; then
+        echo
+        echo "请选择协议:"
+        echo " 1) AnyTLS"
+        echo " 2) AnyTLS+WS"
+        echo " 3) AnyTLS+WSS"
+        echo " 4) SOCKS5"
+        echo " 5) HTTP"
+        echo " 6) HTTPS"
+        read -r -p "请选择 [1-6]: " pick || return 0
+        case "$pick" in
+            1) proto="anytls" ;;
+            2) proto="anytls+ws" ;;
+            3) proto="anytls+wss" ;;
+            4) proto="socks5" ;;
+            5) proto="http" ;;
+            6) proto="https" ;;
+            *) die "请输入 1-6" ;;
+        esac
+    fi
+    proto="$(printf '%s' "$proto" | tr '[:upper:]' '[:lower:]')"
+    case "$proto" in
+        socks) proto="socks5" ;;
+        anytls|anytls+ws|anytls+wss|socks5|http|https) ;;
+        *) die "不支持的协议: $proto（可选 anytls / anytls+ws / anytls+wss / socks5 / http / https）" ;;
+    esac
+
+    local default_port
+    default_port="$(pick_free_port)"
+    if [ -z "$port" ]; then
+        read -r -p "请输入端口 [${default_port}]: " port || true
+        port="${port:-$default_port}"
+    fi
+    [[ "$port" =~ ^[0-9]+$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "无效端口: $port"
+    local name
+    name="$(printf '%s' "$proto" | tr '+' '-')-${port}"
+    local target
+    target="$(conf_path "$name")"
+    [ ! -e "$target" ] || die "配置已存在: $name（删除: xpk del $name）"
+
+    local password username="" path=""
+    password="$(random_secret)"
+    case "$proto" in
+        anytls|anytls+ws|anytls+wss) path="/xpk" ;;
+        *) username="xpk" ;;
+    esac
+    local esc_password
+    esc_password="$(toml_escape "$password")"
+
+    local tmp="${target}.tmp.$$"
+    cat >"$tmp" <<EOF
+# Generated by xpk.sh $XPK_VERSION (server inbound)
+version = 2
+state_file = "state.txt"
+
+[log]
+level = "info"
+console = false
+output = "${XPK_LOG_DIR}/current.log"
+
+[[inbounds]]
+tag = "xpk-in"
+type = "${proto}"
+listen = "::"
+port = ${port}
+EOF
+    case "$proto" in
+        anytls|anytls+ws|anytls+wss)
+            cat >>"$tmp" <<EOF
+password = "${esc_password}"
+EOF
+            if [ "$proto" != "anytls" ]; then
+                printf 'path = "%s"\n' "$path" >>"$tmp"
+            fi
+            ;;
+        socks5)
+            cat >>"$tmp" <<EOF
+username = "${username}"
+password = "${esc_password}"
+udp = true
+EOF
+            ;;
+        http|https)
+            cat >>"$tmp" <<EOF
+username = "${username}"
+password = "${esc_password}"
+EOF
+            ;;
+    esac
+    cat >>"$tmp" <<EOF
+
+[[outbounds]]
+tag = "direct"
+type = "direct"
+
+[route]
+final = "direct"
+udp_final = "direct"
+EOF
+    chmod 0600 "$tmp"
+    printf '校验生成的配置...\n'
+    if ! "$XPK_BIN" check -c "$tmp"; then
+        rm -f "$tmp"
+        die "生成的配置未通过 xpk check"
+    fi
+    mv -f "$tmp" "$target"
+    chmod 0600 "$target"
+    ok "已创建服务端配置: ${target}"
+    printf '  本机监听: [::]:%s（IPv4 + IPv6）\n' "$port"
+
+    if is_running; then
+        service_stop >/dev/null 2>&1 || true
+    fi
+    ln -sfn "${name}.toml" "$XPK_ACTIVE_CONF"
+    printf '%s\n' "$name" >"$XPK_ACTIVE_NAME"
+    chmod 0600 "$XPK_ACTIVE_NAME"
+    service_start || true
+
+    local ipv4 ipv6
+    ipv4="$(detect_public_ip 4)"
+    ipv6="$(detect_public_ip 6)"
+    if [ -z "$ipv4" ]; then
+        ipv4="$(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)"
+    fi
+    if [ -z "$ipv6" ]; then
+        ipv6="$(ip -6 -o addr show scope global 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)"
+    fi
+    print_client_config "$name" "$proto" "$port" "$password" "$username" "$path" "$ipv4" "$ipv6"
 }
 
 cmd_del() {
@@ -877,59 +1135,7 @@ choose_config() {
 }
 
 menu_add() {
-    local pick="" proto="" name="" server="" port="" password="" sni="" username="" local_port="1080"
-    local ws_host="" path=""
-    echo
-    echo "请选择协议:"
-    echo " 1) AnyTLS"
-    echo " 2) AnyTLS+WS"
-    echo " 3) AnyTLS+WSS"
-    echo " 4) SOCKS5"
-    echo " 5) HTTP"
-    echo " 6) HTTPS"
-    read -r -p "请选择 [1-6]: " pick || return 0
-    case "$pick" in
-        1) proto="anytls" ;;
-        2) proto="anytls+ws" ;;
-        3) proto="anytls+wss" ;;
-        4) proto="socks5" ;;
-        5) proto="http" ;;
-        6) proto="https" ;;
-        *) warn "请输入 1-6"; return 1 ;;
-    esac
-    read -r -p "配置名称 (字母数字 . _ -，例如 hk): " name || return 0
-    [ -n "$name" ] || { info "已取消"; return 0; }
-    read -r -p "服务器地址（IP 或域名）: " server || return 0
-    [ -n "$server" ] || { warn "服务器地址不能为空"; return 1; }
-    read -r -p "服务器端口: " port || return 0
-    [ -n "$port" ] || { warn "端口不能为空"; return 1; }
-    if [ "$proto" = "anytls" ] || [ "$proto" = "anytls+ws" ] || [ "$proto" = "anytls+wss" ] || [ "$proto" = "https" ]; then
-        read -r -p "TLS SNI（可空，默认服务器地址）: " sni || true
-    fi
-    if [ "$proto" = "anytls+ws" ] || [ "$proto" = "anytls+wss" ]; then
-        read -r -p "WebSocket Host（可空，默认同 SNI/服务器）: " ws_host || true
-        read -r -p "WebSocket 路径 [/xpk]: " path || true
-        path="${path:-/xpk}"
-    fi
-    if [ "$proto" = "anytls" ] || [ "$proto" = "anytls+ws" ] || [ "$proto" = "anytls+wss" ]; then
-        read -r -s -p "AnyTLS 密码: " password || true
-        echo
-    else
-        read -r -p "认证用户名（可空）: " username || true
-        read -r -s -p "认证密码（可空）: " password || true
-        echo
-    fi
-    read -r -p "本地 SOCKS5 端口 [1080]: " local_port || true
-    local_port="${local_port:-1080}"
-
-    local args=("$name" "$proto" "$server" "$port")
-    [ -n "$password" ] && args+=(--password "$password")
-    [ -n "$sni" ] && args+=(--sni "$sni")
-    [ -n "$username" ] && args+=(--username "$username")
-    [ -n "$ws_host" ] && args+=(--ws-host "$ws_host")
-    [ -n "$path" ] && args+=(--path "$path")
-    [ "$local_port" != "1080" ] && args+=(--local-port "$local_port")
-    ( cmd_add "${args[@]}" ) || true
+    ( cmd_add ) || true
     menu_pause
 }
 
@@ -1139,6 +1345,7 @@ cmd_main() {
         show|cat) require_root show; cmd_show "$@" ;;
         use) require_root use; require_installed; cmd_use "$@" ;;
         add) require_root add; require_installed; load_env; cmd_add "$@" ;;
+        add-client|client-add) require_root add-client; require_installed; load_env; cmd_add_client "$@" ;;
         remove|rm|delete|del) require_root del; require_installed; cmd_del "$@" ;;
         check|validate) require_root check; require_installed; cmd_check "$@" ;;
         start) require_root start; require_installed; service_start ;;
