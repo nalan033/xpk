@@ -35,6 +35,7 @@ fi
 green=$'\e[32m'; yellow=$'\e[33m'; red=$'\e[31m'; cyan=$'\e[36m'; bold=$'\e[1m'; reset=$'\e[0m'
 say()  { printf '%s\n' "$*"; }
 ok()   { printf '%s✔%s %s\n' "$green" "$reset" "$*"; }
+info() { printf '%s•%s %s\n' "$cyan" "$reset" "$*"; }
 warn() { printf '%s!%s %s\n' "$yellow" "$reset" "$*" >&2; }
 die()  { printf '%s✘%s %s\n' "$red" "$reset" "$*" >&2; exit 1; }
 
@@ -163,36 +164,6 @@ EOF
     chmod 0600 "$XPK_ENV"
 fi
 
-if [ ! -f "${XPK_CONF_DIR}/direct.toml" ] && ! compgen -G "${XPK_CONF_DIR}/*.toml" >/dev/null; then
-    cat >"${XPK_CONF_DIR}/direct.toml" <<'EOF'
-# 默认直连配置：仅提供本机 SOCKS5 入站，可用于验证安装
-version = 2
-state_file = "state.txt"
-
-[log]
-level = "info"
-console = false
-output = "/var/log/xpk/current.log"
-
-[[inbounds]]
-tag = "socks-in"
-type = "socks5"
-listen = "127.0.0.1"
-port = 1080
-udp = true
-sniff = true
-
-[[outbounds]]
-tag = "direct"
-type = "direct"
-
-[route]
-final = "direct"
-udp_final = "direct"
-EOF
-    chmod 0600 "${XPK_CONF_DIR}/direct.toml"
-fi
-
 # Ensure there is an active config (symlink + name marker).
 if [ ! -f "${XPK_DIR}/active" ] || [ ! -e "${XPK_CONF_DIR}/active.toml" ]; then
     first_conf=""
@@ -234,13 +205,22 @@ EOF
 
 if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
     systemctl daemon-reload
-    systemctl enable xpk.service >/dev/null 2>&1 || true
-    "$XPK_CMD" start || die "xpk 服务启动失败，请查看: systemctl status xpk.service"
-    say "服务管理: systemd (xpk.service)"
+    if [ -f "${XPK_DIR}/active" ] && [ -e "${XPK_CONF_DIR}/active.toml" ]; then
+        "$XPK_CMD" start || die "xpk 服务启动失败，请查看: systemctl status xpk.service"
+        say "服务管理: systemd (xpk.service)"
+    else
+        info "尚未添加配置，服务暂不启动。"
+        say "服务管理: systemd (xpk.service，添加第一个配置后自动启用)"
+    fi
 else
     warn "没有可用的 systemd，将使用后台进程模式（nohup + PID 文件）。"
-    "$XPK_CMD" start || die "xpk 后台进程启动失败，请查看: ${XPK_LOG_DIR}/console.log"
-    say "服务管理: 后台进程（${XPK_STATE_DIR}/xpk.pid）"
+    if [ -f "${XPK_DIR}/active" ] && [ -e "${XPK_CONF_DIR}/active.toml" ]; then
+        "$XPK_CMD" start || die "xpk 后台进程启动失败，请查看: ${XPK_LOG_DIR}/console.log"
+        say "服务管理: 后台进程（${XPK_STATE_DIR}/xpk.pid）"
+    else
+        info "尚未添加配置，服务暂不启动。"
+        say "服务管理: 后台进程（添加第一个配置后自动启用）"
+    fi
 fi
 
 say ""
@@ -250,5 +230,5 @@ say "  当前配置:   $(cat "${XPK_DIR}/active" 2>/dev/null || echo '（无）'
 say "  配置目录:   ${XPK_CONF_DIR}"
 say "  管理命令:   xpk help"
 say "  查看状态:   xpk status"
-say "  添加节点:   xpk add <名称> <协议> <服务器> <端口> [密码] [SNI]"
+say "  添加服务端: xpk add [协议] [端口]（自动随机密码、双栈监听、显示客户端配置）"
 say "  查看日志:   xpk log"
